@@ -68,8 +68,10 @@ impl Receiver {
         s.followed = Some(info);
     }
 
-    fn cursor(&self, x: f64, y: f64) {
-        self.0.lock().unwrap().cursor = Some((x, y));
+    fn cursor(&self, json: String) {
+        if let Ok((x, y)) = serde_json::from_str::<(f64, f64)>(&json) {
+            self.0.lock().unwrap().cursor = Some((x, y));
+        }
     }
 
     fn popups(&self, json: String) {
@@ -142,7 +144,7 @@ if (target) {
 "#;
 
 const CURSOR: &str = r#"
-callDBus(me, "/", "org.justclickit.Windows", "Cursor", workspace.cursorPos.x + 0.0, workspace.cursorPos.y + 0.0);
+callDBus(me, "/", "org.justclickit.Windows", "Cursor", JSON.stringify([workspace.cursorPos.x, workspace.cursorPos.y]));
 "#;
 
 impl Tracker {
