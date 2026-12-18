@@ -1,5 +1,7 @@
 mod keys;
+mod kwin;
 mod overlay;
+mod grid;
 mod portal;
 
 use std::io::Cursor;
@@ -15,6 +17,7 @@ use schemars::JsonSchema;
 use serde::Deserialize;
 use tokio::sync::Mutex;
 
+use overlay::{Cmd, Overlay};
 use portal::Target;
 
 type ToolResult = Result<CallToolResult, ErrorData>;
@@ -22,6 +25,10 @@ type ToolResult = Result<CallToolResult, ErrorData>;
 #[derive(Clone)]
 struct Server {
     target: Arc<Mutex<Option<Target>>>,
+    overlay: Overlay,
+    tracker: Option<kwin::Tracker>,
+    /// KWin id of the shared window and whether the capture includes its decorations.
+    window: Arc<std::sync::Mutex<Option<(String, bool)>>>,
     tool_router: ToolRouter<Self>,
 }
 
@@ -93,8 +100,78 @@ fn ok(text: impl Into<String>) -> ToolResult {
 const PAUSE: Duration = Duration::from_millis(30);
 
 impl Server {
-    fn new() -> Self {
-        Self { target: Arc::new(Mutex::new(None)), tool_router: Self::tool_router() }
+    async fn new() -> Self {
+        let tracker = match kwin::Tracker::start().await {
+            Ok(t) => Some(t),
+            Err(e) => {
+                eprintln!("just-click-it: no window geometry from KWin, overlay disabled: {e}");
+                None
+            }
+        };
+        let server = Self {
+            target: Arc::new(Mutex::new(None)),
+            overlay: Overlay::start(),
+            tracker,
+            window: Arc::new(std::sync::Mutex::new(None)),
+            tool_router: Self::tool_router(),
+        };
+        if let Some(t) = &server.tracker {
+            let (window, overlay) = (server.window.clone(), server.overlay.clone());
+            t.on_change(Box::new(move |info| {
+                if let Some((id, deco)) = window.lock().unwrap().as_ref() {
+                    if *id == info.id {
+                        overlay.send(Cmd::Rect(visible_rect(info, *deco)));
+                    }
+                }
+            }));
+        }
+        server
+    }
+
+    /// The shared window's rectangle on screen, if known.
+    fn window_rect(&self) -> Option<kwin::Rect> {
+        let (id, deco) = self.window.lock().unwrap().clone()?;
+        let info = self.tracker.as_ref()?.get(&id)?;
+        Some(if deco { info.frame } else { info.client })
+    }
+
+    /// Input goes to the window's current position on screen.
+    async fn target_at_window(&self) -> Result<tokio::sync::MutexGuard<'_, Option<Target>>, ErrorData> {
+        let guard = self.target.lock().await;
+        let Some(t) = guard.as_ref() else {
+            return Err(err("No window selected yet. Ask the user to pick one in the window picker, or call select_window."));
+        };
+        let r = self.window_rect().ok_or_else(|| err("Could not find where the window is on screen."))?;
+        *t.offset.lock().unwrap() = (r.x, r.y);
+        Ok(guard)
+    }
+
+    /// Size of the coordinate space for input: the window's logical size.
+    fn logical_size(&self, t: &Target) -> Option<(u32, u32)> {
+        if let Some(r) = self.window_rect() {
+            return Some((r.w.round() as u32, r.h.round() as u32));
+        }
+        if t.size.0 > 0 && t.size.1 > 0 {
+            return Some(t.size);
+        }
+        t.with_frame(|f| (f.width, f.height))
+    }
+
+    async fn identify_window(&self) {
+        *self.window.lock().unwrap() = None;
+        self.overlay.send(Cmd::Rect(None));
+        let Some(tracker) = &self.tracker else { return };
+        for _ in 0..50 {
+            let size = self.target.lock().await.as_ref().and_then(|t| t.with_frame(|f| (f.width, f.height)));
+            if let Some((fw, fh)) = size {
+                if let Some((info, deco)) = tracker.find_by_frame_size(fw, fh) {
+                    self.overlay.send(Cmd::Rect(visible_rect(&info, deco)));
+                    *self.window.lock().unwrap() = Some((info.id, deco));
+                }
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
     }
 
     async fn pick(&self) -> anyhow::Result<(u32, u32)> {
@@ -104,18 +181,16 @@ impl Server {
         let t = Target::pick().await?;
         let size = t.size;
         *self.target.lock().await = Some(t);
-        Ok(size)
+        self.identify_window().await;
+        let target = self.target.lock().await;
+        Ok(target.as_ref().and_then(|t| self.logical_size(t)).unwrap_or(size))
     }
 }
 
 macro_rules! target {
-    ($self:ident) => {{
-        let guard = $self.target.lock().await;
-        if guard.is_none() {
-            return Err(err("No window selected yet. Ask the user to pick one in the window picker, or call select_window."));
-        }
-        guard
-    }};
+    ($self:ident) => {
+        $self.target_at_window().await?
+    };
 }
 
 #[tool_router]
@@ -128,8 +203,8 @@ impl Server {
 
     #[tool(description = "Screenshot of the window. Pixel coordinates in the image are the coordinates for click, drag, scroll and move. A grid labels x along the top and y along the left.")]
     async fn screenshot(&self, Parameters(a): Parameters<ScreenshotArgs>) -> ToolResult {
-        let guard = target!(self);
-        let t = guard.as_ref().unwrap();
+        let guard = self.target.lock().await;
+        let t = guard.as_ref().ok_or_else(|| err("No window selected yet. Ask the user to pick one, or call select_window."))?;
         let mut img = None;
         for _ in 0..50 {
             img = t.with_frame(|f| RgbaImage::from_raw(f.width, f.height, f.rgba.clone()));
@@ -139,12 +214,12 @@ impl Server {
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
         let mut img = img.flatten().ok_or_else(|| err("no frame from the window yet"))?;
-        let (w, h) = t.size;
+        let (w, h) = self.logical_size(t).unwrap_or((0, 0));
         if w > 0 && h > 0 && (w, h) != img.dimensions() {
             img = imageops::resize(&img, w, h, imageops::FilterType::Triangle);
         }
         if a.grid.unwrap_or(true) {
-            overlay::draw_grid(&mut img, a.grid_step.unwrap_or(100).max(20));
+            grid::draw_grid(&mut img, a.grid_step.unwrap_or(100).max(20));
         }
         let mut png = Vec::new();
         img.write_to(&mut Cursor::new(&mut png), image::ImageFormat::Png).map_err(err)?;
@@ -166,10 +241,12 @@ impl Server {
         let guard = target!(self);
         let t = guard.as_ref().unwrap();
         t.move_to(a.x, a.y).await.map_err(err)?;
+        self.overlay.send(Cmd::Cursor(a.x, a.y));
         tokio::time::sleep(PAUSE).await;
         for _ in 0..a.count.unwrap_or(1).clamp(1, 3) {
             t.button(button, true).await.map_err(err)?;
             t.button(button, false).await.map_err(err)?;
+            self.overlay.send(Cmd::Click);
             tokio::time::sleep(PAUSE).await;
         }
         ok(format!("Clicked at {}, {}.", a.x, a.y))
@@ -179,6 +256,7 @@ impl Server {
     async fn move_pointer(&self, Parameters(a): Parameters<PointArgs>) -> ToolResult {
         let guard = target!(self);
         guard.as_ref().unwrap().move_to(a.x, a.y).await.map_err(err)?;
+        self.overlay.send(Cmd::Cursor(a.x, a.y));
         ok("Moved.")
     }
 
@@ -191,9 +269,9 @@ impl Server {
         t.button(portal::BTN_LEFT, true).await.map_err(err)?;
         for i in 1..=10 {
             let f = i as f64 / 10.0;
-            t.move_to(a.from_x + (a.to_x - a.from_x) * f, a.from_y + (a.to_y - a.from_y) * f)
-                .await
-                .map_err(err)?;
+            let (x, y) = (a.from_x + (a.to_x - a.from_x) * f, a.from_y + (a.to_y - a.from_y) * f);
+            t.move_to(x, y).await.map_err(err)?;
+            self.overlay.send(Cmd::Cursor(x, y));
             tokio::time::sleep(PAUSE).await;
         }
         t.button(portal::BTN_LEFT, false).await.map_err(err)?;
@@ -205,6 +283,7 @@ impl Server {
         let guard = target!(self);
         let t = guard.as_ref().unwrap();
         t.move_to(a.x, a.y).await.map_err(err)?;
+        self.overlay.send(Cmd::Cursor(a.x, a.y));
         tokio::time::sleep(PAUSE).await;
         t.scroll(a.steps, a.horizontal.unwrap_or(false)).await.map_err(err)?;
         ok("Scrolled.")
@@ -214,6 +293,7 @@ impl Server {
     async fn type_text(&self, Parameters(a): Parameters<TypeArgs>) -> ToolResult {
         let guard = target!(self);
         let t = guard.as_ref().unwrap();
+        self.overlay.send(Cmd::Keys(typed_label(&a.text)));
         for c in a.text.chars() {
             let sym = keys::char_keysym(c);
             t.key(sym, true).await.map_err(err)?;
@@ -228,6 +308,7 @@ impl Server {
         let syms = keys::parse_combo(&a.keys).map_err(|e| ErrorData::invalid_params(e.to_string(), None))?;
         let guard = target!(self);
         let t = guard.as_ref().unwrap();
+        self.overlay.send(Cmd::Keys(keys::combo_label(&a.keys)));
         for &s in &syms {
             t.key(s, true).await.map_err(err)?;
         }
@@ -241,9 +322,22 @@ impl Server {
 #[tool_handler(router = self.tool_router)]
 impl ServerHandler for Server {}
 
+fn visible_rect(info: &kwin::WindowInfo, deco: bool) -> Option<kwin::Rect> {
+    (!info.minimized).then_some(if deco { info.frame } else { info.client })
+}
+
+fn typed_label(text: &str) -> String {
+    let one_line = text.replace('\n', " \u{21b5} ");
+    if one_line.chars().count() > 40 {
+        format!("{}\u{2026}", one_line.chars().take(40).collect::<String>())
+    } else {
+        one_line
+    }
+}
+
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-    let server = Server::new();
+    let server = Server::new().await;
     let picker = server.clone();
     tokio::spawn(async move {
         if let Err(e) = picker.pick().await {
@@ -251,6 +345,10 @@ async fn main() -> anyhow::Result<()> {
         }
     });
     let service = server.serve(rmcp::transport::stdio()).await?;
+    let tracker = service.service().tracker.clone();
     service.waiting().await?;
+    if let Some(t) = tracker {
+        t.stop().await;
+    }
     Ok(())
 }

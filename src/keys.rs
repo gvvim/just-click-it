@@ -71,3 +71,25 @@ pub fn parse_combo(combo: &str) -> Result<Vec<i32>> {
     }
     Ok(syms)
 }
+
+/// "ctrl+shift+t" -> "Ctrl + Shift + T", for the on-screen key display.
+pub fn combo_label(combo: &str) -> String {
+    combo
+        .split('+')
+        .map(|p| {
+            let p = p.trim();
+            match p.to_lowercase().as_str() {
+                "ctrl" | "control" => "Ctrl".into(),
+                "esc" | "escape" => "Esc".into(),
+                "pageup" => "PgUp".into(),
+                "pagedown" => "PgDn".into(),
+                "return" | "enter" => "Enter \u{21b5}".into(),
+                _ => {
+                    let mut c = p.chars();
+                    c.next().map_or(String::new(), |f| f.to_uppercase().chain(c).collect())
+                }
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" + ")
+}

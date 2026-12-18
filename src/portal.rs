@@ -22,7 +22,12 @@ pub struct Frame {
 pub struct Target {
     remote: RemoteDesktop,
     session: Session<RemoteDesktop>,
-    stream: u32,
+    /// The remote desktop session's own stream, covering the whole workspace.
+    input_stream: u32,
+    input_origin: (f64, f64),
+    /// Window position on screen; input coordinates are relative to it.
+    pub offset: Mutex<(f64, f64)>,
+    capture: Session<Screencast>,
     /// Logical size of the window: the coordinate space for input.
     pub size: (u32, u32),
     frame: Arc<Mutex<Option<Frame>>>,
@@ -35,10 +40,26 @@ pub const BTN_RIGHT: i32 = 0x111;
 pub const BTN_MIDDLE: i32 = 0x112;
 
 impl Target {
-    /// Shows the system window picker and connects to the chosen window.
+    /// Shows the system window picker for the capture, then asks for input permission.
+    /// KDE shares the whole workspace when both are asked in one session, so they are separate.
     pub async fn pick() -> Result<Self> {
-        let remote = RemoteDesktop::new().await?;
         let screencast = Screencast::new().await?;
+        let capture = screencast.create_session(Default::default()).await?;
+        screencast
+            .select_sources(
+                &capture,
+                SelectSourcesOptions::default()
+                    .set_sources(SourceType::WINDOW)
+                    .set_multiple(false)
+                    .set_cursor_mode(CursorMode::EMBEDDED),
+            )
+            .await?;
+        let response = screencast.start(&capture, None, Default::default()).await?.response()?;
+        let stream = response.streams().first().cloned().context("no window was shared")?;
+        let (w, h) = stream.size().unwrap_or((0, 0));
+        let fd = screencast.open_pipe_wire_remote(&capture, Default::default()).await?;
+
+        let remote = RemoteDesktop::new().await?;
         let session = remote.create_session(Default::default()).await?;
         remote
             .select_devices(
@@ -47,25 +68,21 @@ impl Target {
             )
             .await?;
         screencast
-            .select_sources(
-                &session,
-                SelectSourcesOptions::default()
-                    .set_sources(SourceType::WINDOW)
-                    .set_multiple(false)
-                    .set_cursor_mode(CursorMode::EMBEDDED),
-            )
+            .select_sources(&session, SelectSourcesOptions::default().set_sources(SourceType::MONITOR))
             .await?;
         let response = remote.start(&session, None, Default::default()).await?.response()?;
-        let stream = response.streams().first().cloned().context("no window was shared")?;
-        let (w, h) = stream.size().unwrap_or((0, 0));
-        let fd = screencast.open_pipe_wire_remote(&session, Default::default()).await?;
+        let input = response.streams().first().cloned().context("no input stream")?;
+        let (ix, iy) = input.position().unwrap_or((0, 0));
 
         let frame = Arc::new(Mutex::new(None));
         let pipeline = start_capture(&fd, stream.pipe_wire_node_id(), frame.clone())?;
         Ok(Self {
             remote,
             session,
-            stream: stream.pipe_wire_node_id(),
+            input_stream: input.pipe_wire_node_id(),
+            input_origin: (ix as f64, iy as f64),
+            offset: Mutex::new((0.0, 0.0)),
+            capture,
             size: (w.max(0) as u32, h.max(0) as u32),
             frame,
             pipeline,
@@ -78,9 +95,11 @@ impl Target {
     }
 
     pub async fn move_to(&self, x: f64, y: f64) -> Result<()> {
+        let (ox, oy) = *self.offset.lock().unwrap();
+        let (x, y) = (x + ox - self.input_origin.0, y + oy - self.input_origin.1);
         Ok(self
             .remote
-            .notify_pointer_motion_absolute(&self.session, self.stream, x, y, Default::default())
+            .notify_pointer_motion_absolute(&self.session, self.input_stream, x, y, Default::default())
             .await?)
     }
 
@@ -109,6 +128,7 @@ impl Target {
     pub async fn close(self) {
         let _ = self.pipeline.set_state(gst::State::Null);
         let _ = self.session.close().await;
+        let _ = self.capture.close().await;
     }
 }
 

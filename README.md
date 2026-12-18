@@ -16,7 +16,10 @@ Add it to your MCP client as a stdio server, for example:
 
     claude mcp add just-click-it -- /path/to/just-click-it/target/release/just-click-it
 
-When it starts, the system picker asks which window to share. Then agents have:
+When it starts, the system picker asks which window to share, then KDE asks to allow remote
+control. While it runs, a red border marks the shared window, an arrow shows the agent's pointer,
+and the keys it presses appear in the bottom right corner. On KDE a small read-only KWin script
+reports where the window is, so clicks land in it wherever it moves. Then agents have:
 
 - `screenshot`: the window with a labelled coordinate grid; image pixels are click coordinates
 - `click`, `move_pointer`, `drag`, `scroll`: pointer input at window coordinates
