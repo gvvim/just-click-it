@@ -6,13 +6,15 @@ edition = "2024"
 [dependencies]
 anyhow = "1.0.105"
 ashpd = { version = "0.14.3", default-features = false, features = ["tokio", "remote_desktop", "screencast"] }
+axum = "0.8.9"
 base64 = "0.23.1"
 fontdue = "0.9.5"
 gstreamer = "0.25.4"
 gstreamer-app = "0.25.2"
 gstreamer-video = "0.25.4"
 image = { version = "0.25.10", default-features = false, features = ["png"] }
-rmcp = { version = "3.16.0", features = ["server", "transport-io", "macros"] }
+ksni = "0.3.9"
+rmcp = { version = "3.16.0", features = ["server", "transport-io", "macros", "transport-streamable-http-server"] }
 schemars = "1.2.3"
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"

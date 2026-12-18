@@ -12,16 +12,24 @@ of the window and input is injected by the compositor, through xdg-desktop-porta
 
 ## Use
 
-Add it to your MCP client as a stdio server, for example:
+Run `just-click-it` (optionally `--port N`, default 7457). It stays in the tray until you quit it.
+From the tray menu choose **Target a window...**: the system picker asks which window to share,
+then KDE asks to allow remote control. **Stop targeting** releases it.
 
-    claude mcp add just-click-it -- /path/to/just-click-it/target/release/just-click-it
+Agents connect over MCP at `http://127.0.0.1:7457/mcp` (localhost only; other Host headers are
+refused), for example:
 
-When it starts, the system picker asks which window to share, then KDE asks to allow remote
-control. While it runs, a red border marks the shared window, an arrow shows the agent's pointer,
-and the keys it presses appear in the bottom right corner. On KDE a small read-only KWin script
-reports where the window is, so clicks land in it wherever it moves. Then agents have:
+    claude mcp add --transport http just-click-it http://127.0.0.1:7457/mcp
+
+While a window is targeted, a red border marks it, an arrow shows the agent's pointer, and the keys
+it presses appear in the bottom right corner.
+
+On KDE, KWin scripts report where the window is, so clicks land in it wherever it moves or however
+it is resized. They read geometry only (no titles or contents): one snapshot of all window sizes
+when you target a window, to tell which one you picked, then only that window.
+
+Tools:
 
 - `screenshot`: the window with a labelled coordinate grid; image pixels are click coordinates
 - `click`, `move_pointer`, `drag`, `scroll`: pointer input at window coordinates
 - `type_text`, `press_keys`: keyboard input ("ctrl+s", "enter", ...)
-- `select_window`: pick another window

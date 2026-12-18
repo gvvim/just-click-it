@@ -1,6 +1,8 @@
+mod app;
 mod keys;
 mod kwin;
 mod overlay;
+mod tray;
 mod grid;
 mod portal;
 
@@ -12,23 +14,19 @@ use base64::Engine;
 use image::{RgbaImage, imageops};
 use rmcp::handler::server::{router::tool::ToolRouter, wrapper::Parameters};
 use rmcp::model::{CallToolResult, ContentBlock as Content, ErrorData};
-use rmcp::{ServerHandler, ServiceExt, tool, tool_handler, tool_router};
+use rmcp::transport::streamable_http_server::{StreamableHttpServerConfig, StreamableHttpService, session::local::LocalSessionManager};
+use rmcp::{ServerHandler, tool, tool_handler, tool_router};
 use schemars::JsonSchema;
 use serde::Deserialize;
-use tokio::sync::Mutex;
 
-use overlay::{Cmd, Overlay};
-use portal::Target;
+use app::{App, NO_TARGET};
+use overlay::Cmd;
 
 type ToolResult = Result<CallToolResult, ErrorData>;
 
 #[derive(Clone)]
 struct Server {
-    target: Arc<Mutex<Option<Target>>>,
-    overlay: Overlay,
-    tracker: Option<kwin::Tracker>,
-    /// KWin id of the shared window and whether the capture includes its decorations.
-    window: Arc<std::sync::Mutex<Option<(String, bool)>>>,
+    app: Arc<App>,
     tool_router: ToolRouter<Self>,
 }
 
@@ -100,111 +98,23 @@ fn ok(text: impl Into<String>) -> ToolResult {
 const PAUSE: Duration = Duration::from_millis(30);
 
 impl Server {
-    async fn new() -> Self {
-        let tracker = match kwin::Tracker::start().await {
-            Ok(t) => Some(t),
-            Err(e) => {
-                eprintln!("just-click-it: no window geometry from KWin, overlay disabled: {e}");
-                None
-            }
-        };
-        let server = Self {
-            target: Arc::new(Mutex::new(None)),
-            overlay: Overlay::start(),
-            tracker,
-            window: Arc::new(std::sync::Mutex::new(None)),
-            tool_router: Self::tool_router(),
-        };
-        if let Some(t) = &server.tracker {
-            let (window, overlay) = (server.window.clone(), server.overlay.clone());
-            t.on_change(Box::new(move |info| {
-                if let Some((id, deco)) = window.lock().unwrap().as_ref() {
-                    if *id == info.id {
-                        overlay.send(Cmd::Rect(visible_rect(info, *deco)));
-                    }
-                }
-            }));
-        }
-        server
-    }
-
-    /// The shared window's rectangle on screen, if known.
-    fn window_rect(&self) -> Option<kwin::Rect> {
-        let (id, deco) = self.window.lock().unwrap().clone()?;
-        let info = self.tracker.as_ref()?.get(&id)?;
-        Some(if deco { info.frame } else { info.client })
-    }
-
-    /// Input goes to the window's current position on screen.
-    async fn target_at_window(&self) -> Result<tokio::sync::MutexGuard<'_, Option<Target>>, ErrorData> {
-        let guard = self.target.lock().await;
-        let Some(t) = guard.as_ref() else {
-            return Err(err("No window selected yet. Ask the user to pick one in the window picker, or call select_window."));
-        };
-        let r = self.window_rect().ok_or_else(|| err("Could not find where the window is on screen."))?;
-        *t.offset.lock().unwrap() = (r.x, r.y);
-        Ok(guard)
-    }
-
-    /// Size of the coordinate space for input: the window's logical size.
-    fn logical_size(&self, t: &Target) -> Option<(u32, u32)> {
-        if let Some(r) = self.window_rect() {
-            return Some((r.w.round() as u32, r.h.round() as u32));
-        }
-        if t.size.0 > 0 && t.size.1 > 0 {
-            return Some(t.size);
-        }
-        t.with_frame(|f| (f.width, f.height))
-    }
-
-    async fn identify_window(&self) {
-        *self.window.lock().unwrap() = None;
-        self.overlay.send(Cmd::Rect(None));
-        let Some(tracker) = &self.tracker else { return };
-        for _ in 0..50 {
-            let size = self.target.lock().await.as_ref().and_then(|t| t.with_frame(|f| (f.width, f.height)));
-            if let Some((fw, fh)) = size {
-                if let Some((info, deco)) = tracker.find_by_frame_size(fw, fh) {
-                    self.overlay.send(Cmd::Rect(visible_rect(&info, deco)));
-                    *self.window.lock().unwrap() = Some((info.id, deco));
-                }
-                return;
-            }
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        }
-    }
-
-    async fn pick(&self) -> anyhow::Result<(u32, u32)> {
-        if let Some(old) = self.target.lock().await.take() {
-            old.close().await;
-        }
-        let t = Target::pick().await?;
-        let size = t.size;
-        *self.target.lock().await = Some(t);
-        self.identify_window().await;
-        let target = self.target.lock().await;
-        Ok(target.as_ref().and_then(|t| self.logical_size(t)).unwrap_or(size))
+    fn new(app: Arc<App>) -> Self {
+        Self { app, tool_router: Self::tool_router() }
     }
 }
 
 macro_rules! target {
     ($self:ident) => {
-        $self.target_at_window().await?
+        $self.app.target_for_input().await?
     };
 }
 
 #[tool_router]
 impl Server {
-    #[tool(description = "Ask the user to pick the window to work with (opens the system picker). Only needed to switch windows or if the first pick was cancelled.")]
-    async fn select_window(&self) -> ToolResult {
-        let (w, h) = self.pick().await.map_err(err)?;
-        ok(format!("Window selected, {w}x{h}."))
-    }
-
-    #[tool(description = "Screenshot of the window. Pixel coordinates in the image are the coordinates for click, drag, scroll and move. A grid labels x along the top and y along the left.")]
+    #[tool(description = "Screenshot of the window. Pixel coordinates in the image are the coordinates for click, drag, scroll and move. A grid labels x along the top and y along the left. Take a new one after anything that may move or resize content, since old coordinates go stale.")]
     async fn screenshot(&self, Parameters(a): Parameters<ScreenshotArgs>) -> ToolResult {
-        let guard = self.target.lock().await;
-        let t = guard.as_ref().ok_or_else(|| err("No window selected yet. Ask the user to pick one, or call select_window."))?;
+        let guard = self.app.target.lock().await;
+        let t = guard.as_ref().ok_or_else(|| err(NO_TARGET))?;
         let mut img = None;
         for _ in 0..50 {
             img = t.with_frame(|f| RgbaImage::from_raw(f.width, f.height, f.rgba.clone()));
@@ -214,7 +124,7 @@ impl Server {
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
         let mut img = img.flatten().ok_or_else(|| err("no frame from the window yet"))?;
-        let (w, h) = self.logical_size(t).unwrap_or((0, 0));
+        let (w, h) = self.app.logical_size(t).unwrap_or((0, 0));
         if w > 0 && h > 0 && (w, h) != img.dimensions() {
             img = imageops::resize(&img, w, h, imageops::FilterType::Triangle);
         }
@@ -241,12 +151,12 @@ impl Server {
         let guard = target!(self);
         let t = guard.as_ref().unwrap();
         t.move_to(a.x, a.y).await.map_err(err)?;
-        self.overlay.send(Cmd::Cursor(a.x, a.y));
+        self.app.overlay.send(Cmd::Cursor(a.x, a.y));
         tokio::time::sleep(PAUSE).await;
         for _ in 0..a.count.unwrap_or(1).clamp(1, 3) {
             t.button(button, true).await.map_err(err)?;
             t.button(button, false).await.map_err(err)?;
-            self.overlay.send(Cmd::Click);
+            self.app.overlay.send(Cmd::Click);
             tokio::time::sleep(PAUSE).await;
         }
         ok(format!("Clicked at {}, {}.", a.x, a.y))
@@ -256,7 +166,7 @@ impl Server {
     async fn move_pointer(&self, Parameters(a): Parameters<PointArgs>) -> ToolResult {
         let guard = target!(self);
         guard.as_ref().unwrap().move_to(a.x, a.y).await.map_err(err)?;
-        self.overlay.send(Cmd::Cursor(a.x, a.y));
+        self.app.overlay.send(Cmd::Cursor(a.x, a.y));
         ok("Moved.")
     }
 
@@ -271,7 +181,7 @@ impl Server {
             let f = i as f64 / 10.0;
             let (x, y) = (a.from_x + (a.to_x - a.from_x) * f, a.from_y + (a.to_y - a.from_y) * f);
             t.move_to(x, y).await.map_err(err)?;
-            self.overlay.send(Cmd::Cursor(x, y));
+            self.app.overlay.send(Cmd::Cursor(x, y));
             tokio::time::sleep(PAUSE).await;
         }
         t.button(portal::BTN_LEFT, false).await.map_err(err)?;
@@ -283,7 +193,7 @@ impl Server {
         let guard = target!(self);
         let t = guard.as_ref().unwrap();
         t.move_to(a.x, a.y).await.map_err(err)?;
-        self.overlay.send(Cmd::Cursor(a.x, a.y));
+        self.app.overlay.send(Cmd::Cursor(a.x, a.y));
         tokio::time::sleep(PAUSE).await;
         t.scroll(a.steps, a.horizontal.unwrap_or(false)).await.map_err(err)?;
         ok("Scrolled.")
@@ -293,7 +203,7 @@ impl Server {
     async fn type_text(&self, Parameters(a): Parameters<TypeArgs>) -> ToolResult {
         let guard = target!(self);
         let t = guard.as_ref().unwrap();
-        self.overlay.send(Cmd::Keys(typed_label(&a.text)));
+        self.app.overlay.send(Cmd::Keys(typed_label(&a.text)));
         for c in a.text.chars() {
             let sym = keys::char_keysym(c);
             t.key(sym, true).await.map_err(err)?;
@@ -308,7 +218,7 @@ impl Server {
         let syms = keys::parse_combo(&a.keys).map_err(|e| ErrorData::invalid_params(e.to_string(), None))?;
         let guard = target!(self);
         let t = guard.as_ref().unwrap();
-        self.overlay.send(Cmd::Keys(keys::combo_label(&a.keys)));
+        self.app.overlay.send(Cmd::Keys(keys::combo_label(&a.keys)));
         for &s in &syms {
             t.key(s, true).await.map_err(err)?;
         }
@@ -322,10 +232,6 @@ impl Server {
 #[tool_handler(router = self.tool_router)]
 impl ServerHandler for Server {}
 
-fn visible_rect(info: &kwin::WindowInfo, deco: bool) -> Option<kwin::Rect> {
-    (!info.minimized).then_some(if deco { info.frame } else { info.client })
-}
-
 fn typed_label(text: &str) -> String {
     let one_line = text.replace('\n', " \u{21b5} ");
     if one_line.chars().count() > 40 {
@@ -335,20 +241,59 @@ fn typed_label(text: &str) -> String {
     }
 }
 
+const DEFAULT_PORT: u16 = 7457;
+
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-    let server = Server::new().await;
-    let picker = server.clone();
+    let port = std::env::args()
+        .skip_while(|a| a != "--port")
+        .nth(1)
+        .map(|p| p.parse::<u16>())
+        .transpose()?
+        .unwrap_or(DEFAULT_PORT);
+    let address = format!("http://127.0.0.1:{port}/mcp");
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", port)).await?;
+
+    let app = App::new().await;
+    let factory_app = app.clone();
+    let mcp = StreamableHttpService::new(
+        move || Ok(Server::new(factory_app.clone())),
+        Arc::new(LocalSessionManager::default()),
+        StreamableHttpServerConfig::default(),
+    );
+    let router = axum::Router::new().nest_service("/mcp", mcp);
     tokio::spawn(async move {
-        if let Err(e) = picker.pick().await {
-            eprintln!("just-click-it: window not selected: {e}");
+        if let Err(e) = axum::serve(listener, router).await {
+            eprintln!("just-click-it: MCP server stopped: {e}");
         }
     });
-    let service = server.serve(rmcp::transport::stdio()).await?;
-    let tracker = service.service().tracker.clone();
-    service.waiting().await?;
-    if let Some(t) = tracker {
-        t.stop().await;
+
+    let (tx, mut actions) = tokio::sync::mpsc::unbounded_channel();
+    let tray = tray::spawn(address.clone(), tx).await?;
+    let mut targeting = app.targeting.subscribe();
+    eprintln!("just-click-it: MCP at {address}");
+
+    loop {
+        tokio::select! {
+            Some(action) = actions.recv() => match action {
+                tray::Action::Target => {
+                    let app = app.clone();
+                    tokio::spawn(async move {
+                        if let Err(e) = app.pick().await {
+                            eprintln!("just-click-it: no window targeted: {e}");
+                        }
+                    });
+                }
+                tray::Action::Stop => app.stop().await,
+                tray::Action::Quit => break,
+            },
+            Ok(()) = targeting.changed() => {
+                let on = *targeting.borrow_and_update();
+                tray.set_targeting(on).await;
+            }
+            _ = tokio::signal::ctrl_c() => break,
+        }
     }
+    app.shutdown().await;
     Ok(())
 }
