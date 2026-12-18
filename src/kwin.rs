@@ -37,6 +37,7 @@ pub type Listener = Box<dyn Fn(Event) + Send + Sync>;
 struct State {
     snapshot: Vec<WindowInfo>,
     followed: Option<WindowInfo>,
+    popups: Vec<Rect>,
     listener: Option<Listener>,
 }
 
@@ -64,6 +65,12 @@ impl Receiver {
             l(Event::Changed(&info));
         }
         s.followed = Some(info);
+    }
+
+    fn popups(&self, json: String) {
+        if let Ok(list) = serde_json::from_str::<Vec<Rect>>(&json) {
+            self.0.lock().unwrap().popups = list;
+        }
     }
 
     fn closed(&self) {
@@ -98,9 +105,34 @@ if (target) {
     send();
     target.frameGeometryChanged.connect(send);
     target.minimizedChanged.connect(send);
+    target.activeChanged.connect(send);
     target.closed.connect(closed);
+
+    // Menus, dropdowns and tooltips of the same app are separate windows.
+    const popups = new Map();
+    const isPopup = w => w.popupWindow || w.dropdownMenu || w.popupMenu || w.comboBox || w.tooltip || w.menu;
+    const sendPopups = () => callDBus(me, "/", "org.justclickit.Windows", "Popups",
+        JSON.stringify(Array.from(popups.values(), w => rect(w.frameGeometry))));
+    const trackPopup = w => {
+        if (w === target || w.pid !== target.pid || !isPopup(w)) return;
+        const id = w.internalId.toString();
+        popups.set(id, w);
+        w.frameGeometryChanged.connect(sendPopups);
+        w.closed.connect(() => { popups.delete(id); sendPopups(); });
+        sendPopups();
+    };
+    workspace.windowList().forEach(trackPopup);
+    workspace.windowAdded.connect(trackPopup);
 } else {
     closed();
+}
+"#;
+
+const ACTIVATE: &str = r#"
+const target = workspace.windowList().find(w => w.internalId.toString() === "__ID__");
+if (target) {
+    target.minimized = false;
+    workspace.activeWindow = target;
 }
 "#;
 
@@ -120,6 +152,11 @@ impl Tracker {
         self.state.lock().unwrap().listener = Some(l);
     }
 
+    /// Open popups of the followed window's app, in screen coordinates.
+    pub fn popups(&self) -> Vec<Rect> {
+        self.state.lock().unwrap().popups.clone()
+    }
+
     pub fn followed(&self) -> Option<WindowInfo> {
         self.state.lock().unwrap().followed.clone()
     }
@@ -135,18 +172,26 @@ impl Tracker {
     async fn load(&self, kind: &str, body: &str) -> Result<()> {
         let plugin = self.plugin(kind);
         self.unload(kind).await;
-        let dir = std::env::var("XDG_RUNTIME_DIR").unwrap_or_else(|_| "/tmp".into());
-        let path = format!("{dir}/{plugin}.js");
+        let path = self.path(kind);
         std::fs::write(&path, format!("{}{}", COMMON.replace("__NAME__", &self.name), body))?;
         let scripting = self.scripting().await?;
-        let loaded: zbus::Result<i32> = scripting.call("loadScript", &(path.as_str(), plugin.as_str())).await;
-        let _ = std::fs::remove_file(&path);
-        let script = zbus::Proxy::new(&self.conn, "org.kde.KWin", format!("/Scripting/Script{}", loaded?), "org.kde.kwin.Script").await?;
-        let _: () = script.call("run", &()).await?;
-        Ok(())
+        let result = async {
+            let id: i32 = scripting.call("loadScript", &(path.as_str(), plugin.as_str())).await?;
+            let script = zbus::Proxy::new(&self.conn, "org.kde.KWin", format!("/Scripting/Script{id}"), "org.kde.kwin.Script").await?;
+            let _: () = script.call("run", &()).await?;
+            anyhow::Ok(())
+        }
+        .await;
+        result
+    }
+
+    fn path(&self, kind: &str) -> String {
+        let dir = std::env::var("XDG_RUNTIME_DIR").unwrap_or_else(|_| "/tmp".into());
+        format!("{dir}/{}.js", self.plugin(kind))
     }
 
     async fn unload(&self, kind: &str) {
+        let _ = std::fs::remove_file(self.path(kind));
         if let Ok(p) = self.scripting().await {
             let _: zbus::Result<bool> = p.call("unloadScript", &(self.plugin(kind).as_str(),)).await;
         }
@@ -168,9 +213,28 @@ impl Tracker {
         Ok(Some(deco))
     }
 
+    /// Brings the followed window to the front, so input reaches it and not what covers it.
+    pub async fn activate(&self) -> Result<()> {
+        let Some(info) = self.followed() else { return Ok(()) };
+        if info.active && !info.minimized {
+            return Ok(());
+        }
+        self.load("activate", &ACTIVATE.replace("__ID__", &info.id)).await?;
+        for _ in 0..20 {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+            if self.followed().is_some_and(|w| w.active) {
+                break;
+            }
+        }
+        self.unload("activate").await;
+        Ok(())
+    }
+
     pub async fn stop(&self) {
         self.unload("follow").await;
-        self.state.lock().unwrap().followed = None;
+        let mut s = self.state.lock().unwrap();
+        s.followed = None;
+        s.popups.clear();
     }
 }
 

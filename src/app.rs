@@ -3,6 +3,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use image::{Rgba, RgbaImage, imageops};
 use rmcp::model::ErrorData;
 use tokio::sync::{Mutex, MutexGuard, watch};
 
@@ -129,11 +130,50 @@ impl App {
         let Some(t) = guard.as_ref() else {
             return Err(ErrorData::internal_error(NO_TARGET, None));
         };
+        if let Some(tr) = &self.tracker {
+            tr.activate().await.map_err(|e| ErrorData::internal_error(e.to_string(), None))?;
+        }
         let r = self
             .window_rect()
             .ok_or_else(|| ErrorData::internal_error("Could not find where the window is on screen.", None))?;
         *t.offset.lock().unwrap() = (r.x, r.y);
         Ok(guard)
+    }
+}
+
+impl App {
+    /// The window as an image in its logical size, with its open popups pasted on top from the
+    /// workspace capture. The canvas grows right and down to fit popups that reach past the window.
+    pub fn compose(&self, t: &Target) -> Option<RgbaImage> {
+        let f = t.with_frame(|f| RgbaImage::from_raw(f.width, f.height, f.rgba.clone()))??;
+        let (w, h) = self.logical_size(t).unwrap_or(f.dimensions());
+        let base = if (w, h) != f.dimensions() { imageops::resize(&f, w, h, imageops::FilterType::Triangle) } else { f };
+        let (Some(win), Some(tr)) = (self.window_rect(), self.tracker.as_ref()) else { return Some(base) };
+        let popups = tr.popups();
+        if popups.is_empty() {
+            return Some(base);
+        }
+        let screen = t.screen.latest()?;
+        let scale = t.screen_size.filter(|s| s.0 > 0).map_or(1.0, |s| screen.width as f64 / s.0 as f64);
+        let shot = RgbaImage::from_raw(screen.width, screen.height, screen.rgba.clone())?;
+
+        let right = popups.iter().map(|p| p.x + p.w - win.x).fold(w as f64, f64::max);
+        let bottom = popups.iter().map(|p| p.y + p.h - win.y).fold(h as f64, f64::max);
+        let mut canvas = RgbaImage::from_pixel(right.ceil() as u32, bottom.ceil() as u32, Rgba([0, 0, 0, 255]));
+        imageops::overlay(&mut canvas, &base, 0, 0);
+        for p in popups {
+            let sx = ((p.x - t.screen_origin.0) * scale).round().max(0.0) as u32;
+            let sy = ((p.y - t.screen_origin.1) * scale).round().max(0.0) as u32;
+            let sw = ((p.w * scale).round() as u32).min(shot.width().saturating_sub(sx));
+            let sh = ((p.h * scale).round() as u32).min(shot.height().saturating_sub(sy));
+            if sw == 0 || sh == 0 {
+                continue;
+            }
+            let cut = imageops::crop_imm(&shot, sx, sy, sw, sh).to_image();
+            let cut = imageops::resize(&cut, p.w.round().max(1.0) as u32, p.h.round().max(1.0) as u32, imageops::FilterType::Triangle);
+            imageops::overlay(&mut canvas, &cut, (p.x - win.x).round() as i64, (p.y - win.y).round() as i64);
+        }
+        Some(canvas)
     }
 }
 

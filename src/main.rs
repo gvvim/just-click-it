@@ -11,7 +11,6 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use base64::Engine;
-use image::{RgbaImage, imageops};
 use rmcp::handler::server::{router::tool::ToolRouter, wrapper::Parameters};
 use rmcp::model::{CallToolResult, ContentBlock as Content, ErrorData};
 use rmcp::transport::streamable_http_server::{StreamableHttpServerConfig, StreamableHttpService, session::local::LocalSessionManager};
@@ -96,6 +95,7 @@ fn ok(text: impl Into<String>) -> ToolResult {
 }
 
 const PAUSE: Duration = Duration::from_millis(30);
+const KEY_GAP: Duration = Duration::from_millis(6);
 
 impl Server {
     fn new(app: Arc<App>) -> Self {
@@ -117,17 +117,13 @@ impl Server {
         let t = guard.as_ref().ok_or_else(|| err(NO_TARGET))?;
         let mut img = None;
         for _ in 0..50 {
-            img = t.with_frame(|f| RgbaImage::from_raw(f.width, f.height, f.rgba.clone()));
+            img = self.app.compose(t);
             if img.is_some() {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
-        let mut img = img.flatten().ok_or_else(|| err("no frame from the window yet"))?;
-        let (w, h) = self.app.logical_size(t).unwrap_or((0, 0));
-        if w > 0 && h > 0 && (w, h) != img.dimensions() {
-            img = imageops::resize(&img, w, h, imageops::FilterType::Triangle);
-        }
+        let mut img = img.ok_or_else(|| err("no frame from the window yet"))?;
         if a.grid.unwrap_or(true) {
             grid::draw_grid(&mut img, a.grid_step.unwrap_or(100).max(20));
         }
@@ -205,10 +201,19 @@ impl Server {
         let t = guard.as_ref().unwrap();
         self.app.overlay.send(Cmd::Keys(typed_label(&a.text)));
         for c in a.text.chars() {
-            let sym = keys::char_keysym(c);
+            let (sym, shift) = keys::char_keystroke(c);
+            if shift {
+                t.key(keys::SHIFT, true).await.map_err(err)?;
+                tokio::time::sleep(KEY_GAP).await;
+            }
             t.key(sym, true).await.map_err(err)?;
+            tokio::time::sleep(KEY_GAP).await;
             t.key(sym, false).await.map_err(err)?;
-            tokio::time::sleep(Duration::from_millis(8)).await;
+            if shift {
+                tokio::time::sleep(KEY_GAP).await;
+                t.key(keys::SHIFT, false).await.map_err(err)?;
+            }
+            tokio::time::sleep(KEY_GAP).await;
         }
         ok("Typed.")
     }
@@ -221,9 +226,11 @@ impl Server {
         self.app.overlay.send(Cmd::Keys(keys::combo_label(&a.keys)));
         for &s in &syms {
             t.key(s, true).await.map_err(err)?;
+            tokio::time::sleep(KEY_GAP).await;
         }
         for &s in syms.iter().rev() {
             t.key(s, false).await.map_err(err)?;
+            tokio::time::sleep(KEY_GAP).await;
         }
         ok(format!("Pressed {}.", a.keys))
     }

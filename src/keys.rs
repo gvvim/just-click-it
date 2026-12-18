@@ -93,3 +93,19 @@ pub fn combo_label(combo: &str) -> String {
         .collect::<Vec<_>>()
         .join(" + ")
 }
+
+const SHIFTED: &str = "~!@#$%^&*()_+{}|:\"<>?";
+const UNSHIFTED: &str = "`1234567890-=[]\\;',./";
+pub const SHIFT: i32 = 0xFFE1;
+
+/// Keysym to type `c` on a US layout, and whether Shift must be held.
+/// Holding Shift ourselves avoids the compositor applying it late.
+pub fn char_keystroke(c: char) -> (i32, bool) {
+    if c.is_ascii_uppercase() {
+        return (c.to_ascii_lowercase() as i32, true);
+    }
+    if let Some(i) = SHIFTED.find(c) {
+        return (UNSHIFTED.as_bytes()[i] as i32, true);
+    }
+    (char_keysym(c), false)
+}

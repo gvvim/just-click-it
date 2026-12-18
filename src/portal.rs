@@ -11,7 +11,7 @@ use ashpd::desktop::remote_desktop::{Axis, DeviceType, KeyState, RemoteDesktop, 
 use ashpd::desktop::screencast::{CursorMode, Screencast, SelectSourcesOptions, SourceType};
 use gstreamer as gst;
 use gstreamer::prelude::*;
-use gstreamer_app::{AppSink, AppSinkCallbacks};
+use gstreamer_app::AppSink;
 
 pub struct Frame {
     pub width: u32,
@@ -30,8 +30,19 @@ pub struct Target {
     capture: Session<Screencast>,
     /// Logical size of the window: the coordinate space for input.
     pub size: (u32, u32),
-    frame: Arc<Mutex<Option<Frame>>>,
+    window: Capture,
+    /// The whole workspace, from the remote desktop session; popups are cut out of it.
+    pub screen: Capture,
+    /// Logical size of the workspace stream, when the portal says.
+    pub screen_size: Option<(u32, u32)>,
+    pub screen_origin: (f64, f64),
+}
+
+/// A PipeWire stream whose newest frame is copied out only when asked for.
+pub struct Capture {
     pipeline: gst::Pipeline,
+    sink: AppSink,
+    last: Mutex<Option<Arc<Frame>>>,
     _fd: OwnedFd,
 }
 
@@ -73,10 +84,13 @@ impl Target {
         let response = remote.start(&session, None, Default::default()).await?.response()?;
         let input = response.streams().first().cloned().context("no input stream")?;
         let (ix, iy) = input.position().unwrap_or((0, 0));
+        let screen_fd = screencast.open_pipe_wire_remote(&session, Default::default()).await?;
 
-        let frame = Arc::new(Mutex::new(None));
-        let pipeline = start_capture(&fd, stream.pipe_wire_node_id(), frame.clone())?;
         Ok(Self {
+            window: Capture::start(fd, stream.pipe_wire_node_id())?,
+            screen: Capture::start(screen_fd, input.pipe_wire_node_id())?,
+            screen_size: input.size().map(|(w, h)| (w.max(0) as u32, h.max(0) as u32)),
+            screen_origin: (ix as f64, iy as f64),
             remote,
             session,
             input_stream: input.pipe_wire_node_id(),
@@ -84,14 +98,11 @@ impl Target {
             offset: Mutex::new((0.0, 0.0)),
             capture,
             size: (w.max(0) as u32, h.max(0) as u32),
-            frame,
-            pipeline,
-            _fd: fd,
         })
     }
 
     pub fn with_frame<T>(&self, f: impl FnOnce(&Frame) -> T) -> Option<T> {
-        self.frame.lock().unwrap().as_ref().map(f)
+        self.window.latest().as_deref().map(f)
     }
 
     pub async fn move_to(&self, x: f64, y: f64) -> Result<()> {
@@ -126,7 +137,8 @@ impl Target {
     }
 
     pub async fn close(self) {
-        let _ = self.pipeline.set_state(gst::State::Null);
+        let _ = self.window.pipeline.set_state(gst::State::Null);
+        let _ = self.screen.pipeline.set_state(gst::State::Null);
         let _ = self.session.close().await;
         let _ = self.capture.close().await;
     }
@@ -136,43 +148,48 @@ fn state(pressed: bool) -> KeyState {
     if pressed { KeyState::Pressed } else { KeyState::Released }
 }
 
-fn start_capture(fd: &OwnedFd, node: u32, out: Arc<Mutex<Option<Frame>>>) -> Result<gst::Pipeline> {
-    gst::init()?;
-    let desc = format!(
-        "pipewiresrc fd={} path={} always-copy=true ! videoconvert ! \
-         video/x-raw,format=RGBA ! appsink name=sink max-buffers=1 drop=true sync=false",
-        fd.as_raw_fd(),
-        node
-    );
-    let pipeline = gst::parse::launch(&desc)?
-        .downcast::<gst::Pipeline>()
-        .map_err(|_| anyhow!("not a pipeline"))?;
-    let sink = pipeline
-        .by_name("sink")
-        .context("no appsink")?
-        .downcast::<AppSink>()
-        .map_err(|_| anyhow!("not an appsink"))?;
-    sink.set_callbacks(
-        AppSinkCallbacks::builder()
-            .new_sample(move |sink| {
-                let sample = sink.pull_sample().map_err(|_| gst::FlowError::Eos)?;
-                let s = sample.caps().and_then(|c| c.structure(0).map(|s| s.to_owned()));
-                let (Some(s), Some(buf)) = (s, sample.buffer()) else {
-                    return Ok(gst::FlowSuccess::Ok);
-                };
-                let w = s.get::<i32>("width").unwrap_or(0) as u32;
-                let h = s.get::<i32>("height").unwrap_or(0) as u32;
-                let map = buf.map_readable().map_err(|_| gst::FlowError::Error)?;
-                let stride = map.len() / h.max(1) as usize;
-                let mut rgba = Vec::with_capacity((w * h * 4) as usize);
-                for row in map.chunks(stride).take(h as usize) {
-                    rgba.extend_from_slice(&row[..(w * 4) as usize]);
-                }
-                *out.lock().unwrap() = Some(Frame { width: w, height: h, rgba });
-                Ok(gst::FlowSuccess::Ok)
-            })
-            .build(),
-    );
-    pipeline.set_state(gst::State::Playing)?;
-    Ok(pipeline)
+impl Capture {
+    fn start(fd: OwnedFd, node: u32) -> Result<Self> {
+        gst::init()?;
+        let desc = format!(
+            "pipewiresrc fd={} path={} always-copy=true ! videoconvert ! \
+             video/x-raw,format=RGBA ! appsink name=sink max-buffers=1 drop=true sync=false",
+            fd.as_raw_fd(),
+            node
+        );
+        let pipeline = gst::parse::launch(&desc)?
+            .downcast::<gst::Pipeline>()
+            .map_err(|_| anyhow!("not a pipeline"))?;
+        let sink = pipeline
+            .by_name("sink")
+            .context("no appsink")?
+            .downcast::<AppSink>()
+            .map_err(|_| anyhow!("not an appsink"))?;
+        pipeline.set_state(gst::State::Playing)?;
+        Ok(Self { pipeline, sink, last: Mutex::new(None), _fd: fd })
+    }
+
+    /// The newest frame, or the last one seen if nothing changed since.
+    pub fn latest(&self) -> Option<Arc<Frame>> {
+        let mut last = self.last.lock().unwrap();
+        if let Some(sample) = self.sink.try_pull_sample(gst::ClockTime::ZERO) {
+            if let Some(f) = to_frame(&sample) {
+                *last = Some(Arc::new(f));
+            }
+        }
+        last.clone()
+    }
+}
+
+fn to_frame(sample: &gst::Sample) -> Option<Frame> {
+    let s = sample.caps()?.structure(0)?.to_owned();
+    let w = s.get::<i32>("width").ok()? as u32;
+    let h = s.get::<i32>("height").ok()? as u32;
+    let map = sample.buffer()?.map_readable().ok()?;
+    let stride = map.len() / h.max(1) as usize;
+    let mut rgba = Vec::with_capacity((w * h * 4) as usize);
+    for row in map.chunks(stride).take(h as usize) {
+        rgba.extend_from_slice(&row[..(w * 4) as usize]);
+    }
+    Some(Frame { width: w, height: h, rgba })
 }
