@@ -7,6 +7,8 @@ of the window and input is injected by the compositor, through xdg-desktop-porta
 
 ## Build
 
+The tray settings dialog uses the system Python 3 and python3-pyqt5.
+
     sudo apt install libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev
     ./build.sh            # release build, installed to ~/.local/bin
     ./build.sh --no-install
@@ -22,7 +24,9 @@ refused), for example:
 
     claude mcp add --transport http just-click-it http://127.0.0.1:7457/mcp
 
-While a window is targeted, a red border marks it, an arrow shows the agent's pointer, and the keys
+Open **Settings...** in the tray menu to start at login, choose the overlay color, smooth cursor movement, or set a delay before each input action and screenshot. Port changes apply on restart. An explicit `--port` overrides the saved value.
+
+While a window is targeted, an animated dashed border marks it, an arrow shows the agent's pointer, and the keys
 it presses appear in the bottom right corner.
 
 On KDE, KWin scripts report where the window is, so clicks land in it wherever it moves or however

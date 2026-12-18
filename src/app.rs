@@ -14,9 +14,20 @@ use crate::portal::Target;
 pub const NO_TARGET: &str =
     "No window is targeted. Ask the user to choose one from the just-click-it tray icon (Target a window...).";
 
+/// A temporary access token, kept in memory only.
+pub struct Token {
+    pub value: String,
+    pub expires: Option<std::time::SystemTime>,
+    /// Changes with every new token, so sessions authorized with an old one are locked again.
+    pub generation: u64,
+}
+
 pub struct App {
+    pub token: std::sync::Mutex<Option<Token>>,
     pub target: Mutex<Option<Target>>,
     pub overlay: Overlay,
+    pub settings: watch::Sender<crate::settings::Settings>,
+    cursor: Mutex<Option<(f64, f64)>>,
     tracker: Option<kwin::Tracker>,
     /// Whether the capture includes the window's decorations; None when its position is unknown.
     deco: std::sync::Mutex<Option<bool>>,
@@ -25,7 +36,7 @@ pub struct App {
 }
 
 impl App {
-    pub async fn new() -> Arc<Self> {
+    pub async fn new(settings: crate::settings::Settings) -> Arc<Self> {
         let tracker = match kwin::Tracker::start().await {
             Ok(t) => Some(t),
             Err(e) => {
@@ -35,7 +46,10 @@ impl App {
         };
         let app = Arc::new(Self {
             target: Mutex::new(None),
-            overlay: Overlay::start(),
+            overlay: Overlay::start(settings.color),
+            settings: watch::channel(settings).0,
+            token: std::sync::Mutex::new(None),
+            cursor: Mutex::new(None),
             tracker,
             deco: std::sync::Mutex::new(None),
             targeting: watch::channel(false).0,
@@ -69,6 +83,32 @@ impl App {
         Ok(())
     }
 
+    pub async fn delay(&self) {
+        let ms = self.settings.borrow().delay_ms;
+        if ms > 0 {
+            tokio::time::sleep(Duration::from_millis(ms.into())).await;
+        }
+    }
+
+    pub async fn move_cursor(&self, x: f64, y: f64, animate: bool) {
+        let mut cursor = self.cursor.lock().await;
+        if let Some((sx, sy)) = *cursor {
+            let distance = (x - sx).hypot(y - sy);
+            if animate && self.settings.borrow().smooth && distance > 3.0 {
+                let steps = (distance.sqrt() * 0.5).clamp(5.0, 16.0) as u32;
+                let start = tokio::time::Instant::now();
+                for i in 1..steps {
+                    let t = i as f64 / steps as f64;
+                    let f = t * t * (3.0 - 2.0 * t);
+                    self.overlay.send(Cmd::Cursor(sx + (x - sx) * f, sy + (y - sy) * f));
+                    tokio::time::sleep_until(start + Duration::from_millis(16 * i as u64)).await;
+                }
+            }
+        }
+        self.overlay.send(Cmd::Cursor(x, y));
+        *cursor = Some((x, y));
+    }
+
     pub async fn stop(&self) {
         if let Some(t) = self.target.lock().await.take() {
             t.close().await;
@@ -77,6 +117,7 @@ impl App {
         if let Some(tr) = &self.tracker {
             tr.stop().await;
         }
+        *self.cursor.lock().await = None;
         self.overlay.send(Cmd::Rect(None));
         self.targeting.send_replace(false);
     }
@@ -106,6 +147,26 @@ impl App {
         }
     }
 
+    /// The generation of the current token, if one is set and not expired.
+    pub fn valid_token(&self) -> Option<u64> {
+        let mut token = self.token.lock().unwrap();
+        if token.as_ref().is_some_and(|t| t.expires.is_some_and(|e| e <= std::time::SystemTime::now())) {
+            *token = None;
+        }
+        token.as_ref().map(|t| t.generation)
+    }
+
+    /// Checks a token an agent presents; returns its generation when it matches.
+    pub fn check_token(&self, presented: &str) -> Option<u64> {
+        let generation = self.valid_token()?;
+        let token = self.token.lock().unwrap();
+        let value = token.as_ref()?.value.as_bytes();
+        let presented = presented.trim().as_bytes();
+        // Constant-time compare.
+        let same = value.len() == presented.len() && value.iter().zip(presented).fold(0, |d, (a, b)| d | (a ^ b)) == 0;
+        same.then_some(generation)
+    }
+
     /// Where the user's pointer is now, to put it back after pointer input.
     pub async fn user_cursor(&self) -> Option<(f64, f64)> {
         self.tracker.as_ref()?.cursor().await.ok().flatten()
@@ -131,6 +192,7 @@ impl App {
 
     /// The target, with input aimed at the window's current position on screen.
     pub async fn target_for_input(&self) -> Result<MutexGuard<'_, Option<Target>>, ErrorData> {
+        self.delay().await;
         let guard = self.target.lock().await;
         let Some(t) = guard.as_ref() else {
             return Err(ErrorData::internal_error(NO_TARGET, None));

@@ -1,3 +1,4 @@
+mod settings;
 mod app;
 mod keys;
 mod kwin;
@@ -13,6 +14,7 @@ use std::time::Duration;
 use base64::Engine;
 use rmcp::handler::server::{router::tool::ToolRouter, wrapper::Parameters};
 use rmcp::model::{CallToolResult, ContentBlock as Content, ErrorData};
+use axum::response::IntoResponse;
 use rmcp::transport::streamable_http_server::{StreamableHttpServerConfig, StreamableHttpService, session::local::LocalSessionManager};
 use rmcp::{ServerHandler, tool, tool_handler, tool_router};
 use schemars::JsonSchema;
@@ -26,6 +28,8 @@ type ToolResult = Result<CallToolResult, ErrorData>;
 #[derive(Clone)]
 struct Server {
     app: Arc<App>,
+    /// Token generation this session was authorized with.
+    authorized: Arc<std::sync::Mutex<Option<u64>>>,
     tool_router: ToolRouter<Self>,
 }
 
@@ -109,7 +113,20 @@ const KEY_GAP: Duration = Duration::from_millis(6);
 
 impl Server {
     fn new(app: Arc<App>) -> Self {
-        Self { app, tool_router: Self::tool_router() }
+        Self { app, authorized: Default::default(), tool_router: Self::tool_router() }
+    }
+
+    fn check_access(&self) -> Result<(), ErrorData> {
+        if !self.app.settings.borrow().require_token {
+            return Ok(());
+        }
+        let Some(current) = self.app.valid_token() else {
+            return Err(err("just-click-it requires a token, and none is active. Ask the user to create one in the tray's Settings and paste it to you, then call authorize."));
+        };
+        if *self.authorized.lock().unwrap() != Some(current) {
+            return Err(err("Not authorized. Ask the user for the just-click-it token from the tray's Settings, then call authorize with it."));
+        }
+        Ok(())
     }
 }
 
@@ -119,10 +136,29 @@ macro_rules! target {
     };
 }
 
+#[derive(Deserialize, JsonSchema)]
+struct AuthorizeArgs {
+    /// The token the user copied from just-click-it's Settings.
+    token: String,
+}
+
 #[tool_router]
 impl Server {
+    #[tool(description = "Unlock this session with the token the user gives you. Only needed when other tools say a token is required.")]
+    async fn authorize(&self, Parameters(a): Parameters<AuthorizeArgs>) -> ToolResult {
+        match self.app.check_token(&a.token) {
+            Some(generation) => {
+                *self.authorized.lock().unwrap() = Some(generation);
+                ok("Authorized.")
+            }
+            None => Err(err("That token is not valid or has expired.")),
+        }
+    }
+
     #[tool(description = "Screenshot of the window. Pixel coordinates in the image are the coordinates for click, drag, scroll and move. A grid labels x along the top and y along the left. Take a new one after anything that may move or resize content, since old coordinates go stale.")]
     async fn screenshot(&self, Parameters(a): Parameters<ScreenshotArgs>) -> ToolResult {
+        self.check_access()?;
+        self.app.delay().await;
         let guard = self.app.target.lock().await;
         let t = guard.as_ref().ok_or_else(|| err(NO_TARGET))?;
         let mut img = None;
@@ -134,6 +170,7 @@ impl Server {
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
         let mut img = img.ok_or_else(|| err("no frame from the window yet"))?;
+        self.app.overlay.send(Cmd::Screenshot);
         if a.grid.unwrap_or(true) {
             grid::draw_grid(&mut img, a.grid_step.unwrap_or(100).max(20));
         }
@@ -148,9 +185,10 @@ impl Server {
 
     #[tool(description = "Tap a point in the window with touch input, like a left click. Does not move the user's mouse cursor. If the app ignores touch, use mouse_click.")]
     async fn click(&self, Parameters(a): Parameters<TapArgs>) -> ToolResult {
+        self.check_access()?;
         let guard = target!(self);
+        self.app.move_cursor(a.x, a.y, true).await;
         let t = guard.as_ref().unwrap();
-        self.app.overlay.send(Cmd::Cursor(a.x, a.y));
         for _ in 0..a.count.unwrap_or(1).clamp(1, 3) {
             t.touch_down(a.x, a.y).await.map_err(err)?;
             tokio::time::sleep(PAUSE).await;
@@ -163,6 +201,7 @@ impl Server {
 
     #[tool(description = "Click with the real mouse pointer (left, right or middle), then put the user's cursor back where it was. For right clicks, and for apps that ignore touch.")]
     async fn mouse_click(&self, Parameters(a): Parameters<ClickArgs>) -> ToolResult {
+        self.check_access()?;
         let button = match a.button.as_deref().unwrap_or("left") {
             "left" => portal::BTN_LEFT,
             "right" => portal::BTN_RIGHT,
@@ -170,10 +209,10 @@ impl Server {
             b => return Err(ErrorData::invalid_params(format!("unknown button {b}"), None)),
         };
         let guard = target!(self);
+        self.app.move_cursor(a.x, a.y, true).await;
         let t = guard.as_ref().unwrap();
         let home = self.app.user_cursor().await;
         t.move_to(a.x, a.y).await.map_err(err)?;
-        self.app.overlay.send(Cmd::Cursor(a.x, a.y));
         tokio::time::sleep(PAUSE).await;
         for _ in 0..a.count.unwrap_or(1).clamp(1, 3) {
             t.button(button, true).await.map_err(err)?;
@@ -187,24 +226,26 @@ impl Server {
 
     #[tool(description = "Move the real mouse pointer to a point, for hover effects. This moves the user's cursor and leaves it there.")]
     async fn move_pointer(&self, Parameters(a): Parameters<PointArgs>) -> ToolResult {
+        self.check_access()?;
         let guard = target!(self);
+        self.app.move_cursor(a.x, a.y, true).await;
         guard.as_ref().unwrap().move_to(a.x, a.y).await.map_err(err)?;
-        self.app.overlay.send(Cmd::Cursor(a.x, a.y));
         ok("Moved.")
     }
 
     #[tool(description = "Drag with touch from one point to another. Does not move the user's mouse cursor.")]
     async fn drag(&self, Parameters(a): Parameters<DragArgs>) -> ToolResult {
+        self.check_access()?;
         let guard = target!(self);
         let t = guard.as_ref().unwrap();
+        self.app.move_cursor(a.from_x, a.from_y, true).await;
         t.touch_down(a.from_x, a.from_y).await.map_err(err)?;
-        self.app.overlay.send(Cmd::Cursor(a.from_x, a.from_y));
         tokio::time::sleep(PAUSE).await;
         for i in 1..=10 {
             let f = i as f64 / 10.0;
             let (x, y) = (a.from_x + (a.to_x - a.from_x) * f, a.from_y + (a.to_y - a.from_y) * f);
             t.touch_move(x, y).await.map_err(err)?;
-            self.app.overlay.send(Cmd::Cursor(x, y));
+            self.app.move_cursor(x, y, false).await;
             tokio::time::sleep(PAUSE).await;
         }
         t.touch_up().await.map_err(err)?;
@@ -213,11 +254,12 @@ impl Server {
 
     #[tool(description = "Scroll the mouse wheel over a point, then put the user's cursor back.")]
     async fn scroll(&self, Parameters(a): Parameters<ScrollArgs>) -> ToolResult {
+        self.check_access()?;
         let guard = target!(self);
+        self.app.move_cursor(a.x, a.y, true).await;
         let t = guard.as_ref().unwrap();
         let home = self.app.user_cursor().await;
         t.move_to(a.x, a.y).await.map_err(err)?;
-        self.app.overlay.send(Cmd::Cursor(a.x, a.y));
         tokio::time::sleep(PAUSE).await;
         t.scroll(a.steps, a.horizontal.unwrap_or(false)).await.map_err(err)?;
         tokio::time::sleep(PAUSE).await;
@@ -227,6 +269,7 @@ impl Server {
 
     #[tool(description = "Type text into the focused field. Click the field first if needed.")]
     async fn type_text(&self, Parameters(a): Parameters<TypeArgs>) -> ToolResult {
+        self.check_access()?;
         let guard = target!(self);
         let t = guard.as_ref().unwrap();
         self.app.overlay.send(Cmd::Keys(typed_label(&a.text)));
@@ -250,6 +293,7 @@ impl Server {
 
     #[tool(description = "Press a key or key combination, like \"enter\", \"ctrl+s\", \"shift+tab\", \"f5\".")]
     async fn press_keys(&self, Parameters(a): Parameters<KeysArgs>) -> ToolResult {
+        self.check_access()?;
         let syms = keys::parse_combo(&a.keys).map_err(|e| ErrorData::invalid_params(e.to_string(), None))?;
         let guard = target!(self);
         let t = guard.as_ref().unwrap();
@@ -284,27 +328,36 @@ async fn restore(t: &portal::Target, home: Option<(f64, f64)>) {
     }
 }
 
-const DEFAULT_PORT: u16 = 7457;
+/// Browsers add an Origin header to requests from web pages; MCP clients don't.
+async fn reject_browsers(req: axum::extract::Request, next: axum::middleware::Next) -> axum::response::Response {
+    if req.headers().contains_key(axum::http::header::ORIGIN) {
+        return axum::http::StatusCode::FORBIDDEN.into_response();
+    }
+    next.run(req).await
+}
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
+    let settings = settings::Settings::load()?;
     let port = std::env::args()
         .skip_while(|a| a != "--port")
         .nth(1)
         .map(|p| p.parse::<u16>())
         .transpose()?
-        .unwrap_or(DEFAULT_PORT);
+        .unwrap_or(settings.port);
     let address = format!("http://127.0.0.1:{port}/mcp");
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", port)).await?;
 
-    let app = App::new().await;
+    let app = App::new(settings).await;
     let factory_app = app.clone();
     let mcp = StreamableHttpService::new(
         move || Ok(Server::new(factory_app.clone())),
         Arc::new(LocalSessionManager::default()),
         StreamableHttpServerConfig::default(),
     );
-    let router = axum::Router::new().nest_service("/mcp", mcp);
+    let router = axum::Router::new()
+        .nest_service("/mcp", mcp)
+        .layer(axum::middleware::from_fn(reject_browsers));
     tokio::spawn(async move {
         if let Err(e) = axum::serve(listener, router).await {
             eprintln!("just-click-it: MCP server stopped: {e}");
@@ -313,6 +366,7 @@ async fn main() -> anyhow::Result<()> {
 
     let (tx, mut actions) = tokio::sync::mpsc::unbounded_channel();
     let tray = tray::spawn(address.clone(), tx).await?;
+    let mut editor: Option<tokio::task::JoinHandle<()>> = None;
     let mut targeting = app.targeting.subscribe();
     eprintln!("just-click-it: MCP at {address}");
 
@@ -328,6 +382,38 @@ async fn main() -> anyhow::Result<()> {
                     });
                 }
                 tray::Action::Stop => app.stop().await,
+                tray::Action::Settings => {
+                    if editor.as_ref().is_some_and(|task| !task.is_finished()) {
+                        continue;
+                    }
+                    let app = app.clone();
+                    let settings = app.settings.borrow().clone();
+                    app.valid_token();
+                    let token = app.token.lock().unwrap().as_ref().map_or_else(Default::default, |t| settings::TokenState {
+                        token: Some(t.value.clone()),
+                        expires: t.expires.and_then(|e| e.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_secs()),
+                    });
+                    editor = Some(tokio::spawn(async move {
+                        match settings.edit(token).await {
+                            Ok(Some((updated, token))) => {
+                                app.overlay.send(Cmd::Color(updated.color));
+                                app.settings.send_replace(updated);
+                                let mut current = app.token.lock().unwrap();
+                                let changed = current.as_ref().map(|t| &t.value) != token.token.as_ref();
+                                if changed {
+                                    let generation = current.as_ref().map_or(0, |t| t.generation) + 1;
+                                    *current = token.token.map(|value| app::Token {
+                                        value,
+                                        expires: token.expires.map(|s| std::time::UNIX_EPOCH + Duration::from_secs(s)),
+                                        generation,
+                                    });
+                                }
+                            }
+                            Ok(None) => {}
+                            Err(e) => eprintln!("just-click-it: {e}"),
+                        }
+                    }));
+                }
                 tray::Action::Quit => break,
             },
             Ok(()) = targeting.changed() => {

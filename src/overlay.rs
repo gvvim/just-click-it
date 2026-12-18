@@ -1,4 +1,4 @@
-//! Click-through layer-shell overlay over the shared window: a red border, the agent's
+//! Click-through layer-shell overlay over the shared window: a dashed border, the agent's
 //! virtual cursor, and the keys it presses in the bottom right corner.
 
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
@@ -16,13 +16,14 @@ use smithay_client_toolkit::shell::wlr_layer::{
 };
 use smithay_client_toolkit::shm::{Shm, ShmHandler, slot::SlotPool};
 use smithay_client_toolkit::{delegate_dispatch2, delegate_registry, registry_handlers};
-use tiny_skia::{Color, FillRule, Paint, PathBuilder, Pixmap, Rect, Stroke, Transform};
+use tiny_skia::{Color, FillRule, Paint, PathBuilder, PixmapMut, LineCap, LineJoin, StrokeDash, Stroke, Transform};
 
 use crate::kwin;
 
-const BORDER: f32 = 3.0;
+const BORDER: f32 = 1.5;
 const MARGIN: i32 = 4;
 const KEY_SHOWN: Duration = Duration::from_millis(2500);
+const EYE_SHOWN: Duration = Duration::from_millis(850);
 const CLICK_SHOWN: Duration = Duration::from_millis(400);
 
 pub enum Cmd {
@@ -31,6 +32,8 @@ pub enum Cmd {
     /// Pointer position in window coordinates.
     Cursor(f64, f64),
     Click,
+    Screenshot,
+    Color([u8; 3]),
     Keys(String),
 }
 
@@ -38,10 +41,10 @@ pub enum Cmd {
 pub struct Overlay(Sender<Cmd>);
 
 impl Overlay {
-    pub fn start() -> Self {
+    pub fn start(color: [u8; 3]) -> Self {
         let (tx, rx) = mpsc::channel();
         std::thread::spawn(move || {
-            if let Err(e) = run(rx) {
+            if let Err(e) = run(rx, color) {
                 eprintln!("just-click-it: overlay unavailable: {e}");
             }
         });
@@ -67,11 +70,14 @@ struct State {
 
     rect: Option<kwin::Rect>,
     cursor: Option<(f64, f64)>,
+    color: [u8; 3],
+    started: Instant,
+    screenshot: Option<Instant>,
     clicked: Option<Instant>,
     keys: Vec<(String, Instant)>,
 }
 
-fn run(rx: Receiver<Cmd>) -> anyhow::Result<()> {
+fn run(rx: Receiver<Cmd>, color: [u8; 3]) -> anyhow::Result<()> {
     let conn = Connection::connect_to_env()?;
     let (globals, mut queue) = registry_queue_init(&conn)?;
     let qh = queue.handle();
@@ -89,13 +95,16 @@ fn run(rx: Receiver<Cmd>) -> anyhow::Result<()> {
         font: load_font(),
         rect: None,
         cursor: None,
+        color,
+        started: Instant::now(),
+        screenshot: None,
         clicked: None,
         keys: Vec::new(),
     };
     queue.roundtrip(&mut state)?;
 
     loop {
-        let animating = state.clicked.is_some() || !state.keys.is_empty();
+        let animating = state.layer.is_some();
         let wait = if animating { Duration::from_millis(50) } else { Duration::from_secs(1) };
         let mut dirty = animating;
         match rx.recv_timeout(wait) {
@@ -128,11 +137,19 @@ impl State {
         match cmd {
             Cmd::Rect(r) => {
                 if r != self.rect {
+                    if r.is_none() {
+                        self.cursor = None;
+                        self.keys.clear();
+                        self.clicked = None;
+                        self.screenshot = None;
+                    }
                     self.rect = r;
                     self.place(qh);
                 }
             }
+            Cmd::Color(color) => self.color = color,
             Cmd::Cursor(x, y) => self.cursor = Some((x, y)),
+            Cmd::Screenshot => self.screenshot = Some(Instant::now()),
             Cmd::Click => self.clicked = Some(Instant::now()),
             Cmd::Keys(k) => {
                 self.keys.push((k, Instant::now()));
@@ -200,44 +217,56 @@ impl State {
         }
         let (Some(layer), true, Some(_)) = (&self.layer, self.configured, self.rect) else { return };
         let (w, h) = self.surface_size();
-        let Some(mut pix) = Pixmap::new(w, h) else { return };
+        let stride = w as i32 * 4;
+        let Ok((buffer, canvas)) = self.pool.create_buffer(w as i32, h as i32, stride, wl_shm::Format::Argb8888) else { return };
+        canvas.fill(0);
+        let Some(mut pix) = PixmapMut::from_bytes(canvas, w, h) else { return };
+        let [r, g, b] = self.color;
         let m = MARGIN as f32;
-
-        let mut red = Paint::default();
-        red.set_color(Color::from_rgba8(230, 30, 30, 255));
-        red.anti_alias = true;
-        if let Some(rect) = Rect::from_xywh(m - BORDER / 2.0, m - BORDER / 2.0, w as f32 - 2.0 * m + BORDER, h as f32 - 2.0 * m + BORDER) {
-            let path = PathBuilder::from_rect(rect);
-            pix.stroke_path(&path, &red, &Stroke { width: BORDER, ..Default::default() }, Transform::identity(), None);
+        let (bw, bh) = (w as f32 - 2.0 * m, h as f32 - 2.0 * m);
+        let radius = 8.0_f32.min(bw.min(bh) / 2.0);
+        if let Some(path) = rounded_rect(m, m, bw, bh, radius) {
+            let phase = (now - self.started).as_secs_f32() * 18.0 % 16.0;
+            let mut stroke = Stroke {
+                width: BORDER + 1.5,
+                line_cap: LineCap::Round,
+                dash: StrokeDash::new(vec![9.0, 7.0], -phase),
+                ..Default::default()
+            };
+            pix.stroke_path(&path, &paint(20, 15, 28, 95), &stroke, Transform::identity(), None);
+            stroke.width = BORDER;
+            pix.stroke_path(&path, &paint(r, g, b, 245), &stroke, Transform::identity(), None);
         }
 
         if let Some((cx, cy)) = self.cursor {
             let (x, y) = (cx as f32 + m, cy as f32 + m);
             if let Some(t) = self.clicked {
                 let f = (now - t).as_secs_f32() / CLICK_SHOWN.as_secs_f32();
-                let mut ring = Paint::default();
-                ring.set_color(Color::from_rgba(1.0, 0.2, 0.2, 1.0 - f).unwrap_or(Color::BLACK));
-                ring.anti_alias = true;
+                let ring = paint(r, g, b, (235.0 * (1.0 - f)) as u8);
                 if let Some(c) = PathBuilder::from_circle(x, y, 6.0 + 18.0 * f) {
                     pix.stroke_path(&c, &ring, &Stroke { width: 3.0, ..Default::default() }, Transform::identity(), None);
                 }
             }
-            draw_arrow(&mut pix, x, y);
+            draw_arrow(&mut pix, x, y, self.color);
         }
 
         if let Some(font) = &self.font {
             let mut by = h as f32 - m - 14.0;
             for (text, t) in self.keys.iter().rev() {
                 let fade = 1.0 - ((now - *t).as_secs_f32() / KEY_SHOWN.as_secs_f32()).powi(4);
-                by = draw_key_label(&mut pix, font, text, w as f32 - m - 14.0, by, fade) - 8.0;
+                by = draw_key_label(&mut pix, font, text, w as f32 - m - 14.0, by, fade, self.color) - 8.0;
             }
         }
 
-        let stride = w as i32 * 4;
-        let Ok((buffer, canvas)) = self.pool.create_buffer(w as i32, h as i32, stride, wl_shm::Format::Argb8888) else { return };
-        for (dst, src) in canvas.chunks_exact_mut(4).zip(pix.data().chunks_exact(4)) {
-            dst.copy_from_slice(&[src[2], src[1], src[0], src[3]]);
+        if let Some(t) = self.screenshot {
+            let f = (now - t).as_secs_f32() / EYE_SHOWN.as_secs_f32();
+            if f < 1.0 {
+                draw_eye(&mut pix, w as f32 / 2.0, h as f32 / 2.0, 1.0 - f.powi(3));
+            } else {
+                self.screenshot = None;
+            }
         }
+
         let surface = layer.wl_surface();
         surface.damage_buffer(0, 0, w as i32, h as i32);
         if buffer.attach_to(surface).is_ok() {
@@ -246,44 +275,71 @@ impl State {
     }
 }
 
-fn draw_arrow(pix: &mut Pixmap, x: f32, y: f32) {
-    let pts = [(0.0, 0.0), (0.0, 20.0), (5.0, 15.5), (9.0, 24.0), (12.5, 22.5), (8.5, 14.5), (15.0, 14.5)];
+// Wayland ARGB8888 stores blue first on little-endian systems.
+fn paint(r: u8, g: u8, b: u8, a: u8) -> Paint<'static> {
+    let mut paint = Paint::default();
+    paint.set_color(Color::from_rgba8(b, g, r, a));
+    paint
+}
+
+fn draw_eye(pix: &mut PixmapMut, x: f32, y: f32, alpha: f32) {
+    let transform = Transform::from_translate(x, y);
+    if let Some(disc) = PathBuilder::from_circle(0.0, 0.0, 32.0) {
+        let bg = paint(17, 20, 34, (145.0 * alpha) as u8);
+        pix.fill_path(&disc, &bg, FillRule::Winding, transform, None);
+    }
+    let mut eye = PathBuilder::new();
+    eye.move_to(-20.0, 0.0);
+    eye.cubic_to(-9.0, -17.0, 9.0, -17.0, 20.0, 0.0);
+    eye.cubic_to(9.0, 17.0, -9.0, 17.0, -20.0, 0.0);
+    eye.close();
+    eye.push_circle(0.0, 0.0, 6.0);
+    if let Some(path) = eye.finish() {
+        let ink = paint(255, 255, 255, (220.0 * alpha) as u8);
+        let stroke = Stroke { width: 2.5, line_join: LineJoin::Round, ..Default::default() };
+        pix.stroke_path(&path, &ink, &stroke, transform, None);
+    }
+}
+
+fn draw_arrow(pix: &mut PixmapMut, x: f32, y: f32, [r, g, b]: [u8; 3]) {
+    let pts = [(0.0, 0.0), (3.0, 23.0), (8.0, 17.0), (13.0, 26.0), (17.5, 23.5), (12.5, 14.5), (20.5, 13.5)];
     let mut pb = PathBuilder::new();
     pb.move_to(x + pts[0].0, y + pts[0].1);
     for p in &pts[1..] {
-        pb.line_to(x + p.0, y + p.1);
+        pb.line_to(x + p.0 * 0.72, y + p.1 * 0.72);
     }
     pb.close();
     let Some(path) = pb.finish() else { return };
-    let mut fill = Paint::default();
-    fill.set_color(Color::WHITE);
-    fill.anti_alias = true;
-    pix.fill_path(&path, &fill, FillRule::Winding, Transform::identity(), None);
-    let mut edge = Paint::default();
-    edge.set_color(Color::from_rgba8(230, 30, 30, 255));
-    edge.anti_alias = true;
-    pix.stroke_path(&path, &edge, &Stroke { width: 1.5, ..Default::default() }, Transform::identity(), None);
+    for (width, ink) in [(3.5, paint(20, 15, 28, 170)), (1.7, paint(r, g, b, 255))] {
+        let stroke = Stroke { width, line_join: LineJoin::Round, ..Default::default() };
+        pix.stroke_path(&path, &ink, &stroke, Transform::identity(), None);
+    }
 }
 
 /// Draws a rounded label whose bottom-right corner is at (right, bottom). Returns its top.
-fn draw_key_label(pix: &mut Pixmap, font: &fontdue::Font, text: &str, right: f32, bottom: f32, alpha: f32) -> f32 {
-    const SIZE: f32 = 22.0;
-    const PAD: f32 = 10.0;
+fn draw_key_label(pix: &mut PixmapMut, font: &fontdue::Font, text: &str, right: f32, bottom: f32, alpha: f32, [r, g, b]: [u8; 3]) -> f32 {
+    const SIZE: f32 = 18.0;
+    const PAD: f32 = 12.0;
     let glyphs: Vec<_> = text.chars().map(|c| font.rasterize(c, SIZE)).collect();
     let text_w: f32 = glyphs.iter().map(|g| g.0.advance_width).sum();
     let bw = text_w + 2.0 * PAD;
     let bh = SIZE + 2.0 * PAD * 0.7;
     let (bx, by) = (right - bw, bottom - bh);
 
-    let mut bg = Paint::default();
-    bg.set_color(Color::from_rgba(0.08, 0.08, 0.1, 0.8 * alpha).unwrap_or(Color::BLACK));
-    bg.anti_alias = true;
-    if let Some(path) = rounded_rect(bx, by, bw, bh, 8.0) {
+    let opacity = (175.0 * alpha) as u8;
+    let bg = if 3 * r as u16 + 6 * g as u16 + (b as u16) < 950 {
+        paint(245, 246, 250, opacity)
+    } else {
+        paint(17, 20, 34, opacity)
+    };
+    if let Some(path) = rounded_rect(bx, by, bw, bh, 10.0) {
         pix.fill_path(&path, &bg, FillRule::Winding, Transform::identity(), None);
+        let rim = paint(255, 255, 255, (68.0 * alpha) as u8);
+        pix.stroke_path(&path, &rim, &Stroke::default(), Transform::identity(), None);
     }
 
-    let ascent = font.horizontal_line_metrics(SIZE).map_or(SIZE * 0.8, |m| m.ascent);
-    let baseline = by + PAD * 0.7 + ascent;
+    let baseline = by + (bh + font.horizontal_line_metrics(SIZE)
+        .map_or(SIZE * 0.6, |m| m.ascent + m.descent)) / 2.0;
     let mut pen = bx + PAD;
     let (pw, ph) = (pix.width() as i32, pix.height() as i32);
     let data = pix.data_mut();
@@ -298,8 +354,8 @@ fn draw_key_label(pix: &mut Pixmap, font: &fontdue::Font, text: &str, right: f32
                 }
                 let a = bitmap[row * m.width + col] as f32 / 255.0 * alpha;
                 let i = ((py * pw + px) * 4) as usize;
-                for c in 0..4 {
-                    data[i + c] = (255.0 * a + data[i + c] as f32 * (1.0 - a)) as u8;
+                for (c, value) in [b, g, r, 255].into_iter().enumerate() {
+                    data[i + c] = (value as f32 * a + data[i + c] as f32 * (1.0 - a)) as u8;
                 }
             }
         }

@@ -7,6 +7,7 @@ use tokio::sync::mpsc::UnboundedSender;
 pub enum Action {
     Target,
     Stop,
+    Settings,
     Quit,
 }
 
@@ -77,6 +78,15 @@ impl ksni::Tray for Tray {
             }
             .into(),
             ksni::MenuItem::Separator,
+            StandardItem {
+                label: "Settings...".into(),
+                icon_name: "configure".into(),
+                activate: Box::new(|t: &mut Self| {
+                    let _ = t.actions.send(Action::Settings);
+                }),
+                ..Default::default()
+            }
+            .into(),
             StandardItem {
                 label: "Quit".into(),
                 icon_name: "application-exit".into(),
