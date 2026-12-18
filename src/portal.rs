@@ -75,7 +75,7 @@ impl Target {
         remote
             .select_devices(
                 &session,
-                SelectDevicesOptions::default().set_devices(DeviceType::KEYBOARD | DeviceType::POINTER),
+                SelectDevicesOptions::default().set_devices(DeviceType::KEYBOARD | DeviceType::POINTER | DeviceType::TOUCHSCREEN),
             )
             .await?;
         screencast
@@ -105,13 +105,47 @@ impl Target {
         self.window.latest().as_deref().map(f)
     }
 
-    pub async fn move_to(&self, x: f64, y: f64) -> Result<()> {
+    /// Window coordinates to coordinates in the input stream.
+    fn to_stream(&self, x: f64, y: f64) -> (f64, f64) {
         let (ox, oy) = *self.offset.lock().unwrap();
-        let (x, y) = (x + ox - self.input_origin.0, y + oy - self.input_origin.1);
+        (x + ox - self.input_origin.0, y + oy - self.input_origin.1)
+    }
+
+    pub async fn move_to(&self, x: f64, y: f64) -> Result<()> {
+        let (x, y) = self.to_stream(x, y);
         Ok(self
             .remote
             .notify_pointer_motion_absolute(&self.session, self.input_stream, x, y, Default::default())
             .await?)
+    }
+
+    /// Moves the pointer to a point on screen, in screen coordinates.
+    pub async fn move_to_screen(&self, x: f64, y: f64) -> Result<()> {
+        let (x, y) = (x - self.input_origin.0, y - self.input_origin.1);
+        Ok(self
+            .remote
+            .notify_pointer_motion_absolute(&self.session, self.input_stream, x, y, Default::default())
+            .await?)
+    }
+
+    pub async fn touch_down(&self, x: f64, y: f64) -> Result<()> {
+        let (x, y) = self.to_stream(x, y);
+        Ok(self
+            .remote
+            .notify_touch_down(&self.session, self.input_stream, 0, x, y, Default::default())
+            .await?)
+    }
+
+    pub async fn touch_move(&self, x: f64, y: f64) -> Result<()> {
+        let (x, y) = self.to_stream(x, y);
+        Ok(self
+            .remote
+            .notify_touch_motion(&self.session, self.input_stream, 0, x, y, Default::default())
+            .await?)
+    }
+
+    pub async fn touch_up(&self) -> Result<()> {
+        Ok(self.remote.notify_touch_up(&self.session, 0, Default::default()).await?)
     }
 
     pub async fn button(&self, button: i32, pressed: bool) -> Result<()> {

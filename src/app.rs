@@ -106,6 +106,11 @@ impl App {
         }
     }
 
+    /// Where the user's pointer is now, to put it back after pointer input.
+    pub async fn user_cursor(&self) -> Option<(f64, f64)> {
+        self.tracker.as_ref()?.cursor().await.ok().flatten()
+    }
+
     /// The targeted window's rectangle on screen, if known.
     pub fn window_rect(&self) -> Option<kwin::Rect> {
         let deco = (*self.deco.lock().unwrap())?;

@@ -30,6 +30,11 @@ when you target a window, to tell which one you picked, then only that window.
 
 Tools:
 
-- `screenshot`: the window with a labelled coordinate grid; image pixels are click coordinates
-- `click`, `move_pointer`, `drag`, `scroll`: pointer input at window coordinates
+- `screenshot`: the window and its open menus/popups, with a labelled coordinate grid; image pixels
+  are click coordinates
+- `click`, `drag`: touch input, which leaves your mouse cursor alone
+- `mouse_click`, `scroll`: the real pointer (left/right/middle), then your cursor is put back
+- `move_pointer`: hover with the real pointer (moves your cursor)
 - `type_text`, `press_keys`: keyboard input ("ctrl+s", "enter", ...)
+
+Input brings the targeted window to the front first, so it never lands on a window covering it.

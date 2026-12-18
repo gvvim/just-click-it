@@ -50,6 +50,16 @@ struct ClickArgs {
 }
 
 #[derive(Deserialize, JsonSchema)]
+struct TapArgs {
+    /// X in window coordinates, as shown on the screenshot.
+    x: f64,
+    /// Y in window coordinates, as shown on the screenshot.
+    y: f64,
+    /// Number of taps, 2 for a double tap (default 1).
+    count: Option<u32>,
+}
+
+#[derive(Deserialize, JsonSchema)]
 struct PointArgs {
     x: f64,
     y: f64,
@@ -136,8 +146,23 @@ impl Server {
         ]))
     }
 
-    #[tool(description = "Click at a point in the window.")]
-    async fn click(&self, Parameters(a): Parameters<ClickArgs>) -> ToolResult {
+    #[tool(description = "Tap a point in the window with touch input, like a left click. Does not move the user's mouse cursor. If the app ignores touch, use mouse_click.")]
+    async fn click(&self, Parameters(a): Parameters<TapArgs>) -> ToolResult {
+        let guard = target!(self);
+        let t = guard.as_ref().unwrap();
+        self.app.overlay.send(Cmd::Cursor(a.x, a.y));
+        for _ in 0..a.count.unwrap_or(1).clamp(1, 3) {
+            t.touch_down(a.x, a.y).await.map_err(err)?;
+            tokio::time::sleep(PAUSE).await;
+            t.touch_up().await.map_err(err)?;
+            self.app.overlay.send(Cmd::Click);
+            tokio::time::sleep(PAUSE).await;
+        }
+        ok(format!("Tapped at {}, {}.", a.x, a.y))
+    }
+
+    #[tool(description = "Click with the real mouse pointer (left, right or middle), then put the user's cursor back where it was. For right clicks, and for apps that ignore touch.")]
+    async fn mouse_click(&self, Parameters(a): Parameters<ClickArgs>) -> ToolResult {
         let button = match a.button.as_deref().unwrap_or("left") {
             "left" => portal::BTN_LEFT,
             "right" => portal::BTN_RIGHT,
@@ -146,6 +171,7 @@ impl Server {
         };
         let guard = target!(self);
         let t = guard.as_ref().unwrap();
+        let home = self.app.user_cursor().await;
         t.move_to(a.x, a.y).await.map_err(err)?;
         self.app.overlay.send(Cmd::Cursor(a.x, a.y));
         tokio::time::sleep(PAUSE).await;
@@ -155,10 +181,11 @@ impl Server {
             self.app.overlay.send(Cmd::Click);
             tokio::time::sleep(PAUSE).await;
         }
+        restore(t, home).await;
         ok(format!("Clicked at {}, {}.", a.x, a.y))
     }
 
-    #[tool(description = "Move the pointer without clicking, for hover effects.")]
+    #[tool(description = "Move the real mouse pointer to a point, for hover effects. This moves the user's cursor and leaves it there.")]
     async fn move_pointer(&self, Parameters(a): Parameters<PointArgs>) -> ToolResult {
         let guard = target!(self);
         guard.as_ref().unwrap().move_to(a.x, a.y).await.map_err(err)?;
@@ -166,32 +193,35 @@ impl Server {
         ok("Moved.")
     }
 
-    #[tool(description = "Press the left button at one point, move to another and release.")]
+    #[tool(description = "Drag with touch from one point to another. Does not move the user's mouse cursor.")]
     async fn drag(&self, Parameters(a): Parameters<DragArgs>) -> ToolResult {
         let guard = target!(self);
         let t = guard.as_ref().unwrap();
-        t.move_to(a.from_x, a.from_y).await.map_err(err)?;
+        t.touch_down(a.from_x, a.from_y).await.map_err(err)?;
+        self.app.overlay.send(Cmd::Cursor(a.from_x, a.from_y));
         tokio::time::sleep(PAUSE).await;
-        t.button(portal::BTN_LEFT, true).await.map_err(err)?;
         for i in 1..=10 {
             let f = i as f64 / 10.0;
             let (x, y) = (a.from_x + (a.to_x - a.from_x) * f, a.from_y + (a.to_y - a.from_y) * f);
-            t.move_to(x, y).await.map_err(err)?;
+            t.touch_move(x, y).await.map_err(err)?;
             self.app.overlay.send(Cmd::Cursor(x, y));
             tokio::time::sleep(PAUSE).await;
         }
-        t.button(portal::BTN_LEFT, false).await.map_err(err)?;
+        t.touch_up().await.map_err(err)?;
         ok("Dragged.")
     }
 
-    #[tool(description = "Scroll the mouse wheel over a point.")]
+    #[tool(description = "Scroll the mouse wheel over a point, then put the user's cursor back.")]
     async fn scroll(&self, Parameters(a): Parameters<ScrollArgs>) -> ToolResult {
         let guard = target!(self);
         let t = guard.as_ref().unwrap();
+        let home = self.app.user_cursor().await;
         t.move_to(a.x, a.y).await.map_err(err)?;
         self.app.overlay.send(Cmd::Cursor(a.x, a.y));
         tokio::time::sleep(PAUSE).await;
         t.scroll(a.steps, a.horizontal.unwrap_or(false)).await.map_err(err)?;
+        tokio::time::sleep(PAUSE).await;
+        restore(t, home).await;
         ok("Scrolled.")
     }
 
@@ -245,6 +275,12 @@ fn typed_label(text: &str) -> String {
         format!("{}\u{2026}", one_line.chars().take(40).collect::<String>())
     } else {
         one_line
+    }
+}
+
+async fn restore(t: &portal::Target, home: Option<(f64, f64)>) {
+    if let Some((x, y)) = home {
+        let _ = t.move_to_screen(x, y).await;
     }
 }
 

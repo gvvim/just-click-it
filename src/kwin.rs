@@ -38,6 +38,7 @@ struct State {
     snapshot: Vec<WindowInfo>,
     followed: Option<WindowInfo>,
     popups: Vec<Rect>,
+    cursor: Option<(f64, f64)>,
     listener: Option<Listener>,
 }
 
@@ -65,6 +66,10 @@ impl Receiver {
             l(Event::Changed(&info));
         }
         s.followed = Some(info);
+    }
+
+    fn cursor(&self, x: f64, y: f64) {
+        self.0.lock().unwrap().cursor = Some((x, y));
     }
 
     fn popups(&self, json: String) {
@@ -134,6 +139,10 @@ if (target) {
     target.minimized = false;
     workspace.activeWindow = target;
 }
+"#;
+
+const CURSOR: &str = r#"
+callDBus(me, "/", "org.justclickit.Windows", "Cursor", workspace.cursorPos.x + 0.0, workspace.cursorPos.y + 0.0);
 "#;
 
 impl Tracker {
@@ -228,6 +237,22 @@ impl Tracker {
         }
         self.unload("activate").await;
         Ok(())
+    }
+
+    /// Where the user's pointer is on screen.
+    pub async fn cursor(&self) -> Result<Option<(f64, f64)>> {
+        self.state.lock().unwrap().cursor = None;
+        self.load("cursor", CURSOR).await?;
+        let mut pos = None;
+        for _ in 0..20 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            pos = self.state.lock().unwrap().cursor;
+            if pos.is_some() {
+                break;
+            }
+        }
+        self.unload("cursor").await;
+        Ok(pos)
     }
 
     pub async fn stop(&self) {
