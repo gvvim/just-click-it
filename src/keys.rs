@@ -1,0 +1,73 @@
+//! X keysyms for key names and characters.
+
+use anyhow::{Result, bail};
+
+fn named(name: &str) -> Option<i32> {
+    Some(match name {
+        "ctrl" | "control" => 0xFFE3,
+        "shift" => 0xFFE1,
+        "alt" => 0xFFE9,
+        "super" | "meta" | "win" => 0xFFEB,
+        "altgr" => 0xFE03,
+        "enter" | "return" => 0xFF0D,
+        "tab" => 0xFF09,
+        "escape" | "esc" => 0xFF1B,
+        "backspace" => 0xFF08,
+        "delete" | "del" => 0xFFFF,
+        "insert" => 0xFF63,
+        "home" => 0xFF50,
+        "end" => 0xFF57,
+        "pageup" => 0xFF55,
+        "pagedown" => 0xFF56,
+        "left" => 0xFF51,
+        "up" => 0xFF52,
+        "right" => 0xFF53,
+        "down" => 0xFF54,
+        "space" => 0x20,
+        "menu" => 0xFF67,
+        "capslock" => 0xFFE5,
+        "plus" => 0x2B,
+        f if f.len() > 1 && f.starts_with('f') => {
+            let n: i32 = f[1..].parse().ok()?;
+            if !(1..=24).contains(&n) {
+                return None;
+            }
+            0xFFBD + n
+        }
+        _ => return None,
+    })
+}
+
+pub fn char_keysym(c: char) -> i32 {
+    match c {
+        '\n' => 0xFF0D,
+        '\t' => 0xFF09,
+        c if (' '..='~').contains(&c) || ('\u{a0}'..='\u{ff}').contains(&c) => c as i32,
+        c => 0x0100_0000 | c as i32,
+    }
+}
+
+/// "ctrl+shift+t" -> keysyms in press order.
+pub fn parse_combo(combo: &str) -> Result<Vec<i32>> {
+    let parts: Vec<&str> = combo.split('+').map(str::trim).collect();
+    let mut syms = Vec::new();
+    for (i, part) in parts.iter().enumerate() {
+        let lower = part.to_lowercase();
+        let sym = if let Some(s) = named(&lower) {
+            s
+        } else {
+            let mut chars = part.chars();
+            match (chars.next(), chars.next()) {
+                // A lone letter after modifiers means the key, not the capital.
+                (Some(c), None) if i > 0 => char_keysym(c.to_ascii_lowercase()),
+                (Some(c), None) => char_keysym(c),
+                _ => bail!("unknown key: {part}"),
+            }
+        };
+        syms.push(sym);
+    }
+    if syms.is_empty() {
+        bail!("no keys given");
+    }
+    Ok(syms)
+}
