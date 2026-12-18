@@ -8,7 +8,8 @@ of the window and input is injected by the compositor, through xdg-desktop-porta
 ## Build
 
     sudo apt install libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev
-    cargo build --release
+    ./build.sh            # release build, installed to ~/.local/bin
+    ./build.sh --no-install
 
 ## Use
 
